@@ -1,0 +1,287 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b0e14">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>MiniView</title>
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg">
+<link rel="apple-touch-icon" href="icon.svg">
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+<style>
+:root{--bg:#0b0e14;--panel:#131722;--line:#2a2e39;--txt:#d1d4dc;--mute:#787b86;--up:#26a69a;--dn:#ef5350;--acc:#2962ff}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--txt);font:14px -apple-system,system-ui,Roboto,sans-serif;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100dvh;padding-top:env(safe-area-inset-top)}
+header{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line);background:var(--panel)}
+#sym{font-weight:700;font-size:16px;background:none;border:0;color:var(--txt);padding:4px 6px;border-radius:6px}
+#price{font-weight:700;font-variant-numeric:tabular-nums}
+#chg{font-size:12px;font-variant-numeric:tabular-nums}
+.sp{flex:1}
+button{background:var(--line);color:var(--txt);border:0;border-radius:6px;padding:6px 9px;font:inherit;font-size:13px}
+button.on{background:var(--acc);color:#fff}
+.bar{display:flex;gap:4px;padding:6px 8px;overflow-x:auto;border-bottom:1px solid var(--line);background:var(--panel);scrollbar-width:none}
+.bar::-webkit-scrollbar{display:none}
+.bar button{flex:none}
+#charts{flex:1;display:flex;flex-direction:column;min-height:0}
+#main{flex:1;min-height:0;position:relative}
+#rsi{height:22%;border-top:1px solid var(--line);display:none}
+#legend{position:absolute;left:8px;top:6px;z-index:3;font-size:11px;color:var(--mute);pointer-events:none;font-variant-numeric:tabular-nums}
+#status{position:absolute;left:8px;top:22px;z-index:3;font-size:11px}
+.sheet{position:fixed;inset:0;background:#000a;z-index:10;display:none;align-items:flex-end}
+.sheet.open{display:flex}
+.sheet>div{background:var(--panel);width:100%;max-height:80dvh;border-radius:14px 14px 0 0;padding:12px 12px calc(12px + env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:8px}
+input{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:10px;font:inherit;font-size:16px}
+.list{overflow-y:auto;flex:1}
+.row{display:flex;justify-content:space-between;align-items:center;padding:11px 6px;border-bottom:1px solid var(--line)}
+.row b{font-weight:600}.row small{color:var(--mute)}
+.up{color:var(--up)}.dn{color:var(--dn)}
+h3{margin:4px 0}
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <button id="sym">BTCUSDT ▾</button>
+    <span id="price">—</span><span id="chg"></span>
+    <span class="sp"></span>
+    <button id="alertBtn" title="Alertes">🔔</button>
+    <button id="wlBtn" title="Liste">☰</button>
+  </header>
+  <div class="bar" id="tfs"></div>
+  <div class="bar" id="inds"></div>
+  <div id="charts">
+    <div id="main"><div id="legend"></div><div id="status"></div></div>
+    <div id="rsi"></div>
+  </div>
+</div>
+
+<div class="sheet" id="symSheet"><div>
+  <input id="q" placeholder="Rechercher (ex : ETH, SOL, PEPE…)" autocomplete="off">
+  <div class="list" id="symList"></div>
+</div></div>
+
+<div class="sheet" id="wlSheet"><div>
+  <h3>Liste de surveillance</h3>
+  <div class="list" id="wlList"></div>
+  <button id="wlAdd">+ Ajouter le symbole actuel</button>
+</div></div>
+
+<div class="sheet" id="alSheet"><div>
+  <h3>Alertes de prix</h3>
+  <div style="display:flex;gap:6px"><input id="alPrice" type="number" inputmode="decimal" placeholder="Prix"><button id="alAdd">Créer</button></div>
+  <div class="list" id="alList"></div>
+  <small style="color:var(--mute)">Les alertes fonctionnent tant que l'app est ouverte. Les lignes apparaissent sur le graphique.</small>
+</div></div>
+
+<script>
+'use strict';
+const REST = 'https://data-api.binance.vision/api/v3';
+const WS = 'wss://data-stream.binance.vision/ws/';
+const TFS = ['1m','5m','15m','1h','4h','1d','1w'];
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try{ const v = localStorage.getItem('mv.'+k); return v ? JSON.parse(v) : d; }catch{ return d; } },
+  set(k, v){ try{ localStorage.setItem('mv.'+k, JSON.stringify(v)); }catch{} }
+};
+
+const S = {
+  sym: store.get('sym','BTCUSDT'), tf: store.get('tf','1h'),
+  ind: store.get('ind',{ema20:true,ema50:true,bb:false,vol:true,rsi:false}),
+  wl: store.get('wl',['BTCUSDT','ETHUSDT','SOLUSDT','BNBUSDT','XRPUSDT']),
+  alerts: store.get('alerts',[]), bars: [], ws: null, allSyms: null, reqId: 0
+};
+
+/* ---------- Graphiques ---------- */
+const base = {
+  layout:{background:{color:'#0b0e14'},textColor:'#d1d4dc',fontSize:11},
+  grid:{vertLines:{color:'#1c2030'},horzLines:{color:'#1c2030'}},
+  crosshair:{mode:0}, rightPriceScale:{borderColor:'#2a2e39',minimumWidth:72},
+  timeScale:{borderColor:'#2a2e39',timeVisible:true,secondsVisible:false,rightOffset:5},
+  handleScale:{axisPressedMouseMove:true,pinch:true}, handleScroll:{vertTouchDrag:false},
+  localization:{locale:'fr-FR'}
+};
+const chart = LightweightCharts.createChart($('main'), {...base, autoSize:true});
+const candles = chart.addCandlestickSeries({upColor:'#26a69a',downColor:'#ef5350',wickUpColor:'#26a69a',wickDownColor:'#ef5350',borderVisible:false});
+const volume = chart.addHistogramSeries({priceFormat:{type:'volume'},priceScaleId:'vol',lastValueVisible:false,priceLineVisible:false});
+chart.priceScale('vol').applyOptions({scaleMargins:{top:0.82,bottom:0}});
+const line = (c,w=1.5) => chart.addLineSeries({color:c,lineWidth:w,lastValueVisible:false,priceLineVisible:false,crosshairMarkerVisible:false});
+const ema20 = line('#f7b924'), ema50 = line('#2962ff'), bbU = line('#9c27b0',1), bbM = line('#9c27b066',1), bbL = line('#9c27b0',1);
+
+const rsiChart = LightweightCharts.createChart($('rsi'), {...base, autoSize:true, timeScale:{...base.timeScale, visible:false}});
+const rsiS = rsiChart.addLineSeries({color:'#7e57c2',lineWidth:1.5,priceLineVisible:false});
+[70,30].forEach(p => rsiS.createPriceLine({price:p,color:'#787b86',lineStyle:2,lineWidth:1,axisLabelVisible:false}));
+// synchronisation des échelles de temps
+let syncing = false;
+chart.timeScale().subscribeVisibleLogicalRangeChange(r => { if(syncing||!r) return; syncing=true; rsiChart.timeScale().setVisibleLogicalRange(r); syncing=false; });
+let rsiLock=0;
+rsiChart.timeScale().subscribeVisibleLogicalRangeChange(r => { if(syncing||!r||!S.ind.rsi||Date.now()<rsiLock) return; syncing=true; chart.timeScale().setVisibleLogicalRange(r); syncing=false; });
+
+/* ---------- Indicateurs ---------- */
+function ema(v,n){ const k=2/(n+1), o=[]; let e; v.forEach((x,i)=>{ e = i===0 ? x : x*k + e*(1-k); o.push(i>=n-1?e:null); }); return o; }
+function sma(v,n){ const o=[]; let s=0; v.forEach((x,i)=>{ s+=x; if(i>=n) s-=v[i-n]; o.push(i>=n-1?s/n:null); }); return o; }
+function boll(v,n=20,m=2){ const mid=sma(v,n); return mid.map((md,i)=>{ if(md==null) return [null,null,null]; let q=0; for(let j=i-n+1;j<=i;j++) q+=(v[j]-md)**2; const sd=Math.sqrt(q/n); return [md+m*sd,md,md-m*sd]; }); }
+function rsi(v,n=14){ const o=[]; let g=0,l=0; v.forEach((x,i)=>{ if(i===0){o.push(null);return;} const d=x-v[i-1], up=Math.max(d,0), dn=Math.max(-d,0);
+  if(i<=n){ g+=up; l+=dn; if(i===n){ g/=n; l/=n; o.push(100-100/(1+g/(l||1e-12))); } else o.push(null); }
+  else { g=(g*(n-1)+up)/n; l=(l*(n-1)+dn)/n; o.push(100-100/(1+g/(l||1e-12))); } }); return o; }
+const pts = (arr) => arr.map((v,i)=> v==null ? null : {time:S.bars[i].time, value:v}).filter(Boolean);
+
+function renderIndicators(){
+  const c = S.bars.map(b=>b.close);
+  ema20.setData(S.ind.ema20 ? pts(ema(c,20)) : []);
+  ema50.setData(S.ind.ema50 ? pts(ema(c,50)) : []);
+  if(S.ind.bb){ const b=boll(c); bbU.setData(pts(b.map(x=>x[0]))); bbM.setData(pts(b.map(x=>x[1]))); bbL.setData(pts(b.map(x=>x[2]))); }
+  else [bbU,bbM,bbL].forEach(s=>s.setData([]));
+  volume.setData(S.ind.vol ? S.bars.map(b=>({time:b.time,value:b.vol,color:b.close>=b.open?'#26a69a55':'#ef535055'})) : []);
+  $('rsi').style.display = S.ind.rsi ? 'block' : 'none';
+  rsiS.setData(S.ind.rsi ? pts(rsi(c)) : []);
+  if(S.ind.rsi){ rsiLock=Date.now()+300; setTimeout(()=>{ const r=chart.timeScale().getVisibleLogicalRange(); if(r){ syncing=true; rsiChart.timeScale().setVisibleLogicalRange(r); syncing=false; } },60); }
+}
+
+/* ---------- Données ---------- */
+const parse = k => ({time:Math.floor(k[0]/1000), open:+k[1], high:+k[2], low:+k[3], close:+k[4], vol:+k[5]});
+function fmt(p){ if(p==null||isNaN(p)) return '—'; const d = p>=1000?2:p>=1?4:p>=0.01?6:8; return (+p).toLocaleString('fr-FR',{minimumFractionDigits:2,maximumFractionDigits:d}); }
+function setStatus(t,c){ $('status').textContent=t; $('status').style.color=c||'#787b86'; }
+
+async function load(){
+  const id = ++S.reqId;
+  $('sym').textContent = S.sym+' ▾'; document.title = S.sym+' · MiniView';
+  setStatus('chargement…');
+  try{
+    const r = await fetch(`${REST}/klines?symbol=${S.sym}&interval=${S.tf}&limit=1000`);
+    if(!r.ok) throw new Error(r.status);
+    const data = await r.json(); if(id!==S.reqId) return;
+    S.bars = data.map(parse);
+    candles.setData(S.bars); renderIndicators(); drawAlertLines();
+    const last = S.bars.at(-1).close;
+    const prec = last>=1000?2:last>=1?4:last>=0.01?6:8;
+    candles.applyOptions({priceFormat:{type:'price',precision:prec,minMove:1/10**prec}});
+    const n=S.bars.length; setTimeout(()=>chart.timeScale().setVisibleLogicalRange({from:n-120,to:n+5}),50);
+    updateHeader(); connect();
+  }catch(e){ setStatus('erreur réseau','#ef5350'); console.error(e); }
+}
+
+function connect(){
+  if(S.ws){ S.ws.onclose=null; S.ws.close(); }
+  const s = S.sym.toLowerCase();
+  const ws = new WebSocket(`${WS}${s}@kline_${S.tf}`); S.ws = ws;
+  ws.onopen = () => setStatus('● live','#26a69a');
+  ws.onmessage = ev => {
+    const k = JSON.parse(ev.data).k; if(!k || k.s!==S.sym) return;
+    const b = {time:Math.floor(k.t/1000),open:+k.o,high:+k.h,low:+k.l,close:+k.c,vol:+k.v};
+    const last = S.bars.at(-1);
+    if(last && last.time===b.time) S.bars[S.bars.length-1]=b; else if(!last || b.time>last.time) S.bars.push(b); else return;
+    candles.update(b);
+    if(S.ind.vol) volume.update({time:b.time,value:b.vol,color:b.close>=b.open?'#26a69a55':'#ef535055'});
+    k.x ? renderIndicators() : throttledInd();
+    updateHeader(); checkAlerts(b.close);
+  };
+  ws.onclose = () => { setStatus('reconnexion…','#f7b924'); setTimeout(()=>{ if(S.ws===ws) connect(); }, 3000); };
+}
+let indT=0; function throttledInd(){ const n=Date.now(); if(n-indT>1500){ indT=n; renderIndicators(); } }
+
+let refOpen=null;
+async function updateHeader(){
+  const last = S.bars.at(-1); if(!last) return;
+  $('price').textContent = fmt(last.close);
+  if(refOpen==null || refOpen.sym!==S.sym){
+    refOpen = {sym:S.sym, v:null};
+    try{ const t = await (await fetch(`${REST}/ticker/24hr?symbol=${S.sym}`)).json(); refOpen.v = +t.openPrice; }catch{}
+  }
+  if(refOpen.v){ const c=(last.close/refOpen.v-1)*100; $('chg').textContent=(c>=0?'+':'')+c.toFixed(2)+'% 24h'; $('chg').className=c>=0?'up':'dn'; $('price').className=c>=0?'up':'dn'; }
+}
+
+chart.subscribeCrosshairMove(p => {
+  const d = p && p.seriesData && p.seriesData.get(candles);
+  const b = d || S.bars.at(-1); if(!b){ $('legend').textContent=''; return; }
+  $('legend').innerHTML = `O <b>${fmt(b.open)}</b> H <b>${fmt(b.high)}</b> L <b>${fmt(b.low)}</b> C <b class="${b.close>=b.open?'up':'dn'}">${fmt(b.close)}</b>`;
+});
+
+/* ---------- Barres d'outils ---------- */
+function bar(el, items, isOn, onTap){
+  el.innerHTML=''; items.forEach(([k,label])=>{ const b=document.createElement('button'); b.textContent=label; b.className=isOn(k)?'on':''; b.onclick=()=>{ onTap(k); bar(el,items,isOn,onTap); }; el.appendChild(b); });
+}
+bar($('tfs'), TFS.map(t=>[t,t]), k=>k===S.tf, k=>{ S.tf=k; store.set('tf',k); load(); });
+bar($('inds'), [['ema20','EMA 20'],['ema50','EMA 50'],['bb','Bollinger'],['vol','Volume'],['rsi','RSI 14']], k=>S.ind[k], k=>{ S.ind[k]=!S.ind[k]; store.set('ind',S.ind); renderIndicators(); });
+
+/* ---------- Recherche de symbole ---------- */
+const open = id => $(id).classList.add('open');
+document.querySelectorAll('.sheet').forEach(s => s.addEventListener('click', e => { if(e.target===s) s.classList.remove('open'); }));
+function pick(sym){ S.sym=sym; store.set('sym',sym); document.querySelectorAll('.sheet').forEach(s=>s.classList.remove('open')); load(); }
+
+$('sym').onclick = async () => {
+  open('symSheet'); $('q').value=''; $('q').focus();
+  if(!S.allSyms){
+    $('symList').innerHTML='<div class="row"><small>Chargement des marchés…</small></div>';
+    try{
+      const t = await (await fetch(`${REST}/ticker/24hr`)).json();
+      S.allSyms = t.filter(x=>/(USDT|USDC|FDUSD|EUR|BTC)$/.test(x.symbol) && +x.quoteVolume>0)
+        .map(x=>({s:x.symbol,c:+x.priceChangePercent,p:+x.lastPrice,qv:+x.quoteVolume})).sort((a,b)=>b.qv-a.qv);
+    }catch{ $('symList').innerHTML='<div class="row"><small>Erreur réseau</small></div>'; return; }
+  }
+  renderSyms();
+};
+$('q').oninput = renderSyms;
+function renderSyms(){
+  const q = $('q').value.trim().toUpperCase();
+  const list = S.allSyms.filter(x=>!q || x.s.includes(q)).slice(0,80);
+  $('symList').innerHTML = list.map(x=>`<div class="row" data-s="${x.s}"><b>${x.s}</b><span>${fmt(x.p)} <small class="${x.c>=0?'up':'dn'}">${x.c>=0?'+':''}${x.c.toFixed(2)}%</small></span></div>`).join('');
+}
+$('symList').onclick = e => { const r=e.target.closest('.row'); if(r&&r.dataset.s) pick(r.dataset.s); };
+
+/* ---------- Watchlist ---------- */
+$('wlBtn').onclick = async () => { open('wlSheet'); renderWl(); };
+async function renderWl(){
+  $('wlList').innerHTML = S.wl.map(s=>`<div class="row" data-s="${s}"><b>${s}</b><span><span id="wl-${s}">…</span> <button data-del="${s}">✕</button></span></div>`).join('');
+  try{
+    const t = await (await fetch(`${REST}/ticker/24hr?symbols=${encodeURIComponent(JSON.stringify(S.wl))}`)).json();
+    t.forEach(x=>{ const el=$('wl-'+x.symbol); if(el){ const c=+x.priceChangePercent; el.innerHTML=`${fmt(+x.lastPrice)} <small class="${c>=0?'up':'dn'}">${c>=0?'+':''}${c.toFixed(2)}%</small>`; } });
+  }catch{}
+}
+$('wlList').onclick = e => {
+  const d = e.target.dataset.del;
+  if(d){ S.wl=S.wl.filter(x=>x!==d); store.set('wl',S.wl); renderWl(); return; }
+  const r = e.target.closest('.row'); if(r) pick(r.dataset.s);
+};
+$('wlAdd').onclick = () => { if(!S.wl.includes(S.sym)){ S.wl.push(S.sym); store.set('wl',S.wl); } renderWl(); };
+
+/* ---------- Alertes ---------- */
+let alertLines = [];
+function drawAlertLines(){
+  alertLines.forEach(l=>candles.removePriceLine(l)); alertLines=[];
+  S.alerts.filter(a=>a.sym===S.sym).forEach(a=> alertLines.push(candles.createPriceLine({price:a.price,color:'#f7b924',lineStyle:2,lineWidth:1,axisLabelVisible:true,title:'🔔'})));
+}
+function renderAlerts(){
+  const mine = S.alerts.map((a,i)=>({...a,i}));
+  $('alList').innerHTML = mine.length ? mine.map(a=>`<div class="row"><span><b>${a.sym}</b> ${a.dir==='up'?'≥':'≤'} ${fmt(a.price)}</span><button data-i="${a.i}">✕</button></div>`).join('') : '<div class="row"><small>Aucune alerte</small></div>';
+}
+$('alertBtn').onclick = () => { open('alSheet'); const l=S.bars.at(-1); $('alPrice').value = l ? l.close : ''; renderAlerts(); if('Notification' in window && Notification.permission==='default') Notification.requestPermission(); };
+$('alAdd').onclick = () => {
+  const p = parseFloat($('alPrice').value); const last = S.bars.at(-1); if(!p||!last) return;
+  S.alerts.push({sym:S.sym, price:p, dir: p>=last.close?'up':'down'}); store.set('alerts',S.alerts); renderAlerts(); drawAlertLines();
+};
+$('alList').onclick = e => { const i=e.target.dataset.i; if(i!=null){ S.alerts.splice(+i,1); store.set('alerts',S.alerts); renderAlerts(); drawAlertLines(); } };
+function checkAlerts(price){
+  let hit=false;
+  S.alerts = S.alerts.filter(a=>{
+    if(a.sym!==S.sym) return true;
+    if((a.dir==='up'&&price>=a.price)||(a.dir==='down'&&price<=a.price)){
+      const msg = `${a.sym} a atteint ${fmt(a.price)}`; hit=true;
+      try{ if(Notification.permission==='granted') new Notification('MiniView 🔔',{body:msg,icon:'icon.svg'}); else alert(msg); }catch{ alert(msg); }
+      if(navigator.vibrate) navigator.vibrate([200,100,200]);
+      return false;
+    } return true;
+  });
+  if(hit){ store.set('alerts',S.alerts); drawAlertLines(); }
+}
+
+/* ---------- Cycle de vie ---------- */
+let hiddenAt=0; document.addEventListener('visibilitychange', () => { if(document.hidden) hiddenAt=Date.now(); else if(hiddenAt && Date.now()-hiddenAt>15000) load(); });
+if('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
+load();
+</script>
+</body>
+</html>
