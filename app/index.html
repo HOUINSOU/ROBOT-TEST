@@ -12,6 +12,7 @@
 <link rel="apple-touch-icon" href="icon.svg">
 <script src="https://unpkg.com/lightweight-charts@5.0.9/dist/lightweight-charts.standalone.production.js"></script>
 <script src="indicators.js"></script>
+<script src="drawings.js"></script>
 <style>
 :root{--bg:#0b0e14;--panel:#131722;--line:#2a2e39;--txt:#d1d4dc;--mute:#787b86;--up:#26a69a;--dn:#ef5350;--acc:#2962ff}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
@@ -29,11 +30,22 @@ button.danger{background:#ef535026;color:var(--dn)}
 .bar::-webkit-scrollbar{display:none}
 .bar button{flex:none}
 .bar .sep{flex:none;width:1px;height:20px;background:var(--line);margin:0 4px}
-#fxBtn{font-weight:600}
+#fxBtn,#drawBtn{font-weight:600}
+#dtb[hidden]{display:none}
+#dtb button{padding:5px 7px;display:flex;align-items:center;justify-content:center;min-width:36px;min-height:34px}
+.dsel{position:absolute;left:50%;transform:translateX(-50%);bottom:34px;z-index:5;display:flex;gap:4px;align-items:center;background:#131722f2;border:1px solid var(--line);border-radius:10px;padding:5px;max-width:calc(100% - 12px);overflow-x:auto;scrollbar-width:none}
+.dsel[hidden]{display:none}
+.dsel button{flex:none;min-height:34px;min-width:36px}
+.dsel input[type=color]{width:36px;height:34px}
+.dsel .dname{font-size:11px;color:var(--mute);padding:0 4px;white-space:nowrap}
+.dlg{position:fixed;inset:0;background:#000a;z-index:30;display:flex;align-items:center;justify-content:center;padding:16px}
+.dlg>div{background:var(--panel);border-radius:12px;padding:12px;width:100%;max-width:420px;display:flex;flex-direction:column;gap:10px}
+.dlg textarea{width:100%;background:var(--bg);border:1px solid var(--line);color:var(--txt);border-radius:8px;padding:10px;font:inherit;font-size:16px}
 #main{flex:1;min-height:0;position:relative}
 .lgd{position:absolute;left:6px;z-index:3;font-size:11px;line-height:1.5;pointer-events:none;font-variant-numeric:tabular-nums;max-width:calc(100% - 90px)}
 .lgd .r{pointer-events:auto;display:flex;flex-wrap:wrap;gap:0 6px;align-items:baseline;padding:1px 4px;margin-left:-4px;border-radius:4px;cursor:pointer}
 .lgd .r:active{background:#ffffff14}
+.drawing .lgd .r{pointer-events:none}
 .lgd .n{color:var(--txt)}
 .lgd .off{opacity:.45}
 .lgd .ohlc{color:var(--mute)}
@@ -57,7 +69,7 @@ input[type=color]{width:44px;height:34px;padding:2px;flex:none}
 .btns{display:flex;gap:8px}.btns button{flex:1;padding:11px}
 .up{color:var(--up)}.dn{color:var(--dn)}
 h3{margin:4px 0}
-#toast{position:fixed;left:50%;bottom:calc(24px + env(safe-area-inset-bottom));transform:translateX(-50%);background:#2a2e39;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;z-index:20;opacity:0;transition:opacity .2s;pointer-events:none}
+#toast{position:fixed;left:50%;top:calc(118px + env(safe-area-inset-top));transform:translateX(-50%);background:#2a2e39;color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;z-index:20;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast.show{opacity:1}
 </style>
 </head>
@@ -71,6 +83,7 @@ h3{margin:4px 0}
     <button id="wlBtn" title="Liste de surveillance">☰</button>
   </header>
   <div class="bar" id="tfs"></div>
+  <div class="bar" id="dtb" hidden></div>
   <div id="main"></div>
 </div>
 
@@ -149,6 +162,7 @@ const chart = LC.createChart($('main'), {
   localization:{locale:'fr-FR'}
 });
 const candles = chart.addSeries(LC.CandlestickSeries, {upColor:'#26a69a',downColor:'#ef5350',wickUpColor:'#26a69a',wickDownColor:'#ef5350',borderVisible:false});
+let DR = null; // outils de dessin, initialisés plus bas
 
 /* ---------- Formatage ---------- */
 const precOf = p => p>=1000?2:p>=1?4:p>=0.01?6:8;
@@ -264,7 +278,7 @@ async function load(){
     S.bars = data.map(parse); timeIdx = new Map(S.bars.map((b,i)=>[b.time,i]));
     S.prec = precOf(S.bars.at(-1).close);
     candles.applyOptions({priceFormat:{type:'price',precision:S.prec,minMove:1/10**S.prec}});
-    candles.setData(S.bars); rebuild(); drawAlertLines();
+    candles.setData(S.bars); rebuild(); drawAlertLines(); DR.setSymbol(S.sym);
     const n = S.bars.length; setTimeout(()=>chart.timeScale().setVisibleLogicalRange({from:n-120,to:n+5}),50);
     updateHeader(); connect();
   }catch(e){ setStatus('erreur réseau','#ef5350'); console.error(e); }
@@ -304,11 +318,14 @@ async function updateHeader(){
 /* ---------- Barre d'unités de temps ---------- */
 function renderTfs(){
   $('tfs').innerHTML = Object.keys(TFS).map(t => `<button class="${t===S.tf?'on':''}" data-tf="${t}">${t}</button>`).join('')
-    + `<span class="sep"></span><button id="fxBtn">ƒx Indicateurs</button>`;
+    + `<span class="sep"></span><button id="fxBtn">ƒx Indicateurs</button><button id="drawBtn" class="${$('dtb').hidden?'':'on'}">✏️ Dessins</button>`;
 }
 $('tfs').onclick = e => {
-  const t = e.target.dataset.tf; if(t){ S.tf=t; store.set('tf',t); renderTfs(); load(); }
+  const t = e.target.dataset.tf; if(t){ S.tf=t; store.set('tf',t); $('dtb').hidden = !store.get('dtb', false);
+DR = MVDraw({chart, series:candles, mainEl:$('main'), toolbar:$('dtb'), getBars:()=>S.bars, tfSec, fmt:v=>fmt(v,S.prec), toast, store});
+renderTfs(); load(); }
   if(e.target.id==='fxBtn') openInd();
+  if(e.target.id==='drawBtn'){ $('dtb').hidden = !$('dtb').hidden; store.set('dtb', !$('dtb').hidden); renderTfs(); }
 };
 
 /* ---------- Feuilles ---------- */
@@ -441,6 +458,8 @@ function checkAlerts(price){
 /* ---------- Cycle de vie ---------- */
 let hiddenAt=0; document.addEventListener('visibilitychange', () => { if(document.hidden) hiddenAt=Date.now(); else if(hiddenAt && Date.now()-hiddenAt>15000) load(); });
 if('serviceWorker' in navigator && location.protocol==='https:') navigator.serviceWorker.register('sw.js').catch(()=>{});
+$('dtb').hidden = !store.get('dtb', false);
+DR = MVDraw({chart, series:candles, mainEl:$('main'), toolbar:$('dtb'), getBars:()=>S.bars, tfSec, fmt:v=>fmt(v,S.prec), toast, store});
 renderTfs(); load();
 </script>
 </body>
