@@ -1,10 +1,13 @@
-const CACHE = 'miniview-v1';
-const ASSETS = ['./', './index.html', './manifest.json', './icon.svg',
-  'https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js'];
+// Réseau d'abord (mises à jour immédiates), cache en secours (hors-ligne). Données marché jamais mises en cache.
+const CACHE = 'miniview-v2';
+const ASSETS = ['./', './index.html', './indicators.js', './manifest.json', './icon.svg',
+  'https://unpkg.com/lightweight-charts@5.0.9/dist/lightweight-charts.standalone.production.js'];
 self.addEventListener('install', e => e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
-  const u = new URL(e.request.url);
-  if (u.hostname.includes('binance')) return; // données marché : toujours réseau
-  e.respondWith(caches.match(e.request).then(r => r || fetch(e.request)));
+  if (e.request.method !== 'GET' || new URL(e.request.url).hostname.includes('binance')) return;
+  e.respondWith(fetch(e.request).then(r => {
+    if (r.ok) { const c = r.clone(); caches.open(CACHE).then(k => k.put(e.request, c)); }
+    return r;
+  }).catch(() => caches.match(e.request)));
 });
